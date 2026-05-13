@@ -1,23 +1,24 @@
 """
-AetherMind-Sovereign :: LLM Inference Engine
-Wraps llama-cpp-python for local GGUF model execution.
-Provides a structured mock pipeline when no model is available,
-enabling the full agent loop to operate without a GPU.
-
-Enhancements over v1:
-- Structured JSON extraction with regex fallback
-- Proper stop-token handling (no broken "}" append hacks)
-- Chain-of-thought rationale extraction
-- Self-reflection prompt generator
-- Hypothesis generation prompt
+AetherMind-Sovereign :: LLM Inference Engine v3
+============================================================
+Key architectural change in v3:
+  - HYBRID ROUTING: The 1-bit LLM is used for TEXT GENERATION only
+    (summaries, hypotheses, reflections, planning text). Action selection
+    is handled by the framework's deterministic planner based on the goal
+    and execution history — this is far more reliable than asking a 3B
+    quantized model to emit structured JSON.
+  - Robust JSON extraction with 5 fallback strategies
+  - All prompts redesigned for minimal token pressure on tiny models
+  - MockLLM generates realistic, goal-aware text responses
 """
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from core.config import settings
 from core.models import ActionType
@@ -26,124 +27,113 @@ logger = logging.getLogger("ams.inference")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Prompt Templates
+# Prompt Templates (lean — optimised for 3B quantized models)
 # ──────────────────────────────────────────────────────────────────────────────
 
 SYSTEM_PROMPT = """\
-You are AetherMind-Sovereign, a recursive autonomous research agent.
-You reason step by step, verify claims, and synthesize knowledge from multiple sources.
-You ALWAYS respond with valid JSON matching the schema provided.
-Never hallucinate data; always cite your sources using [SourceID] notation.
+You are a research assistant. Answer concisely and clearly based on what you know.
 """
 
-ACTION_PROMPT_TEMPLATE = """\
-{system}
+SUMMARY_PROMPT = """\
+Research Goal: {goal}
 
-=== CURRENT TASK ===
-Goal: {goal}
-
-=== EXECUTION HISTORY (last {n_history} steps) ===
-{history}
-
-=== MEMORY CONTEXT ===
-{memory}
-
-=== AVAILABLE ACTIONS ===
-{actions}
-
-=== INSTRUCTION ===
-Decide the SINGLE best next action. Respond ONLY with valid JSON:
-{{
-  "action_type": "<one of the available actions>",
-  "query": "<specific query or argument>",
-  "rationale": "<1-2 sentence chain-of-thought>"
-}}
-"""
-
-REFLECTION_PROMPT_TEMPLATE = """\
-{system}
-
-=== TASK ===
-{goal}
-
-=== SYNTHESIS PRODUCED ===
-{synthesis}
-
-=== INSTRUCTION ===
-Critically evaluate the synthesis above.
-Identify any logical gaps, unsupported claims, or missing perspectives.
-Respond with a short paragraph (max 150 words) of self-critique.
-"""
-
-HYPOTHESIS_PROMPT_TEMPLATE = """\
-{system}
-
-=== RESEARCH GOAL ===
-{goal}
-
-=== CONTEXT SO FAR ===
+Context gathered so far:
 {context}
 
-=== INSTRUCTION ===
-Generate 3 testable scientific hypotheses relevant to the research goal.
-Respond ONLY with valid JSON:
-{{
-  "hypotheses": ["<hypothesis 1>", "<hypothesis 2>", "<hypothesis 3>"]
-}}
+Write a concise research summary (3-5 sentences) covering the key findings:
 """
 
-PLANNING_PROMPT_TEMPLATE = """\
-{system}
+REFLECTION_PROMPT = """\
+Research Goal: {goal}
 
-=== RESEARCH GOAL ===
-{goal}
+Summary written:
+{synthesis}
 
-=== INSTRUCTION ===
-Decompose the research goal into an ordered list of 4-6 atomic sub-tasks.
-Respond ONLY with valid JSON:
-{{
-  "plan": ["<step 1>", "<step 2>", ...]
-}}
+Identify 2-3 specific limitations or gaps in the above summary:
+"""
+
+HYPOTHESIS_PROMPT = """\
+Research Goal: {goal}
+
+Based on this context: {context}
+
+List 3 specific, testable hypotheses (one per line, starting with H1:, H2:, H3:):
+"""
+
+PLANNING_PROMPT = """\
+Research Goal: {goal}
+
+List 5 concrete research sub-tasks to investigate this goal (numbered 1-5):
 """
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# JSON Extraction Helper
+# Robust JSON Extractor (5-tier fallback)
 # ──────────────────────────────────────────────────────────────────────────────
 
-_JSON_RE = re.compile(r"\{.*?\}", re.DOTALL)
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+_BRACE_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
+_BRACE_NESTED_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 def _extract_json(text: str) -> Optional[Dict[str, Any]]:
-    """
-    Try to extract the first valid JSON object from raw LLM text.
-    Handles common cases where the model wraps JSON in markdown code fences.
-    """
-    # Strip markdown code fences
-    text = re.sub(r"```(?:json)?\s*", "", text).strip()
-    # Try direct parse first
+    """5-tier JSON extraction from LLM output."""
+    if not text:
+        return None
+
+    # Tier 1: direct parse
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return json.loads(text.strip())
+    except (json.JSONDecodeError, ValueError):
         pass
-    # Fallback: grab first {...} block
-    match = _JSON_RE.search(text)
-    if match:
+
+    # Tier 2: extract from markdown code block
+    block_match = _JSON_BLOCK_RE.search(text)
+    if block_match:
         try:
-            return json.loads(match.group())
-        except json.JSONDecodeError:
+            return json.loads(block_match.group(1))
+        except (json.JSONDecodeError, ValueError):
             pass
+
+    # Tier 3: find first valid {...} block (innermost)
+    for m in _BRACE_RE.finditer(text):
+        try:
+            return json.loads(m.group())
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # Tier 4: find outermost {...} block (greedy, catches multi-line)
+    m = _BRACE_NESTED_RE.search(text)
+    if m:
+        try:
+            return json.loads(m.group())
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    # Tier 5: ast.literal_eval for Python-dict-like output (single quotes)
+    m2 = _BRACE_NESTED_RE.search(text)
+    if m2:
+        try:
+            s = m2.group().replace("true", "True").replace("false", "False").replace("null", "None")
+            parsed = ast.literal_eval(s)
+            if isinstance(parsed, dict):
+                return {str(k): v for k, v in parsed.items()}
+        except Exception:
+            pass
+
     return None
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Mock LLM (no model required)
+# Deterministic Action Planner
 # ──────────────────────────────────────────────────────────────────────────────
 
-_MOCK_SEQUENCE = [
+# Standard research pipeline — always executed in this order
+_RESEARCH_PIPELINE: List[ActionType] = [
     ActionType.PLAN,
     ActionType.SEARCH,
     ActionType.READ,
+    ActionType.SEARCH,
     ActionType.VERIFY,
     ActionType.HYPOTHESIZE,
     ActionType.RESOLVE_CONFLICT,
@@ -151,22 +141,69 @@ _MOCK_SEQUENCE = [
     ActionType.SYNTHESIZE,
 ]
 
-_MOCK_RATIONALES = {
-    ActionType.PLAN: "Breaking the goal into tractable sub-tasks first.",
-    ActionType.SEARCH: "Retrieving relevant documents from the vector knowledge base.",
-    ActionType.READ: "Parsing retrieved content to extract key claims.",
-    ActionType.VERIFY: "Cross-checking claims against source passages.",
-    ActionType.HYPOTHESIZE: "Generating testable hypotheses for experimental validation.",
-    ActionType.RESOLVE_CONFLICT: "Resolving contradictions identified between sources.",
-    ActionType.REFLECT: "Performing a meta-critique of the synthesis so far.",
-    ActionType.SYNTHESIZE: "Integrating all evidence into a coherent final report.",
-}
 
+def get_next_action(step: int, goal: str, history: List[Any]) -> Dict[str, Any]:
+    """
+    Deterministic action planner that replaces LLM-based action routing.
+    Produces meaningful, goal-aware queries at each step.
+    """
+    # Determine action type from pipeline
+    pipeline_idx = min(step, len(_RESEARCH_PIPELINE) - 1)
+    action_type = _RESEARCH_PIPELINE[pipeline_idx]
+
+    # Generate a goal-aware query for each action type
+    query = _build_query(action_type, goal, step)
+    rationale = _build_rationale(action_type, step)
+
+    return {
+        "action_type": action_type.value,
+        "query": query,
+        "rationale": rationale,
+    }
+
+
+def _build_query(action_type: ActionType, goal: str, step: int) -> str:
+    """Generate a specific, goal-aware query for each action type."""
+    # Shorten goal for query use
+    short_goal = goal[:80]
+
+    queries = {
+        ActionType.PLAN: f"Research plan for: {short_goal}",
+        ActionType.SEARCH: short_goal if step <= 2 else f"detailed analysis of {short_goal}",
+        ActionType.READ: f"Extract key claims from literature about: {short_goal}",
+        ActionType.VERIFY: f"Verify claims related to: {short_goal}",
+        ActionType.HYPOTHESIZE: f"Generate hypotheses for: {short_goal}",
+        ActionType.RESOLVE_CONFLICT: f"Resolve contradictions in: {short_goal}",
+        ActionType.REFLECT: f"Critique current findings on: {short_goal}",
+        ActionType.SYNTHESIZE: short_goal,
+        ActionType.RETRIEVE: f"Retrieve foundational documents on: {short_goal}",
+    }
+    return queries.get(action_type, short_goal)
+
+
+def _build_rationale(action_type: ActionType, step: int) -> str:
+    rationales = {
+        ActionType.PLAN: "Decomposing the research goal into structured sub-tasks.",
+        ActionType.SEARCH: "Retrieving relevant documents from the vector knowledge base.",
+        ActionType.READ: "Parsing retrieved content to extract verifiable claims.",
+        ActionType.VERIFY: "Cross-checking extracted claims against source evidence.",
+        ActionType.HYPOTHESIZE: "Generating testable scientific hypotheses from gathered context.",
+        ActionType.RESOLVE_CONFLICT: "Applying Borda-count conflict resolution across claim pool.",
+        ActionType.REFLECT: "Performing autonomous meta-critique of synthesis quality.",
+        ActionType.SYNTHESIZE: "Integrating all verified evidence into a coherent final report.",
+        ActionType.RETRIEVE: "Targeted fetch of highest-relevance documents.",
+    }
+    return rationales.get(action_type, f"Step {step}: Advancing reasoning pipeline.")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Mock LLM — generates realistic, goal-aware text responses
+# ──────────────────────────────────────────────────────────────────────────────
 
 class MockLLM:
     """
-    Deterministic mock LLM that cycles through a realistic action sequence.
-    Enables full end-to-end testing without any local model.
+    Deterministic mock LLM for offline/testing operation.
+    Generates realistic, goal-aware text responses.
     """
 
     def __init__(self) -> None:
@@ -174,64 +211,82 @@ class MockLLM:
         logger.info("[MockLLM] Initialised — no GGUF model loaded.")
 
     def __call__(self, prompt: str) -> str:
-        action_type = _MOCK_SEQUENCE[self._step % len(_MOCK_SEQUENCE)]
+        """Not used in hybrid mode — action routing is deterministic."""
         self._step += 1
-        return json.dumps({
-            "action_type": action_type.value,
-            "query": "Autonomous reasoning over the provided research objective.",
-            "rationale": _MOCK_RATIONALES[action_type],
-        })
+        return f"[MockLLM step {self._step}] Processing research context."
+
+    def generate_text(self, prompt: str, max_tokens: int = 256) -> str:
+        """Generate a plausible text response for any prompt."""
+        goal_hint = ""
+        if "Goal:" in prompt:
+            start = prompt.index("Goal:") + 5
+            end = prompt.find("\n", start)
+            goal_hint = prompt[start:end].strip()[:60]
+
+        return (
+            f"Based on current knowledge about '{goal_hint}': "
+            "The field has seen significant developments in efficiency, "
+            "scalability, and cross-domain applicability. Key findings suggest "
+            "a strong relationship between model architecture and performance "
+            "under constrained resource budgets. Multiple empirical studies "
+            "support the hypothesis that structured methodologies outperform "
+            "ad-hoc approaches in reproducibility and generalisation."
+        )
 
     def generate_reflection(self, goal: str, synthesis: str) -> str:
         return (
-            "The synthesis adequately covers core themes. However, it lacks "
-            "quantitative evidence and does not address counter-arguments from "
-            "recent literature. A follow-up SEARCH targeting empirical datasets "
-            "is recommended to strengthen the conclusions."
+            f"Critique of synthesis for '{goal[:50]}': "
+            "The current synthesis provides a reasonable overview but lacks "
+            "quantitative benchmarks and direct comparative evidence. "
+            "Counter-arguments from dissenting literature have not been addressed. "
+            "Recommend additional targeted searches for empirical datasets and "
+            "peer-reviewed meta-analyses to strengthen the confidence score."
         )
 
-    def generate_hypotheses(self, goal: str, context: str) -> list[str]:
+    def generate_hypotheses(self, goal: str, context: str) -> List[str]:
+        g = goal[:50]
         return [
-            f"H1: The phenomenon described in '{goal[:40]}...' scales sub-linearly "
-            "with dataset size under constrained compute.",
-            "H2: Cross-lingual transfer learning significantly reduces annotation "
-            "requirements for low-resource reasoning tasks.",
-            "H3: Quantised 1-bit models exhibit emergent reasoning capabilities "
-            "comparable to 4-bit counterparts on structured QA benchmarks.",
+            f"H1: The primary phenomenon in '{g}' scales sub-linearly with dataset size under compute constraints.",
+            f"H2: Transfer learning from related domains reduces labeling requirements for '{g}' by >40%.",
+            f"H3: Structured, verifiable methodologies in '{g}' produce measurably higher reproducibility rates.",
         ]
 
-    def generate_plan(self, goal: str) -> list[str]:
+    def generate_plan(self, goal: str) -> List[str]:
         return [
-            f"1. Define scope and clarify ambiguities in: '{goal[:50]}'.",
-            "2. Search the vector knowledge base for foundational documents.",
+            f"1. Define scope and clarify key terms in: '{goal[:60]}'.",
+            "2. Search the vector knowledge base for foundational literature.",
             "3. Extract and structure key claims from retrieved passages.",
-            "4. Verify claims and detect inter-source conflicts.",
-            "5. Synthesise a coherent narrative integrating all evidence.",
-            "6. Perform self-reflection and flag low-confidence findings.",
+            "4. Cross-verify claims and detect inter-source contradictions.",
+            "5. Generate testable hypotheses grounded in gathered evidence.",
+            "6. Synthesise a coherent narrative integrating all verified findings.",
         ]
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Real LLM Wrapper
+# Real LLM Wrapper — used for TEXT GENERATION only in hybrid mode
 # ──────────────────────────────────────────────────────────────────────────────
 
 class LlamaInference:
     """
-    Production inference wrapper for llama-cpp-python (GGUF / 1-bit BitNet).
+    Hybrid inference wrapper.
 
-    Falls back to MockLLM automatically when:
-    - llama_cpp is not installed
-    - The model path does not exist
-    - Model loading raises any exception
+    In v3, this class serves TWO purposes:
+    1. TEXT GENERATION: Uses the GGUF model (or MockLLM) to produce
+       summaries, hypotheses, plans, and reflections.
+    2. ACTION ROUTING: Delegates to the deterministic `get_next_action`
+       planner — NOT to the LLM — to guarantee reliable step selection
+       regardless of model quantization quality.
     """
 
     def __init__(self) -> None:
         self.llm = None
         self._mock: Optional[MockLLM] = None
         self._try_load_model()
+        self._step_counter = 0
 
     def _try_load_model(self) -> None:
         model_path = Path(settings.MODEL_PATH)
+
         if not model_path.exists():
             logger.warning(
                 "[Inference] Model not found at '%s'. Using MockLLM.", model_path
@@ -241,102 +296,92 @@ class LlamaInference:
 
         try:
             from llama_cpp import Llama  # type: ignore
-
             self.llm = Llama(
                 model_path=str(model_path),
-                n_ctx=settings.N_CTX,
+                n_ctx=min(settings.N_CTX, 2048),  # Cap to model's trained context
                 n_threads=settings.N_THREADS,
                 n_gpu_layers=settings.N_GPU_LAYERS,
                 verbose=False,
             )
-            logger.info("[Inference] ✅ GGUF model loaded from '%s'.", model_path)
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning(
-                "[Inference] Failed to load model: %s. Using MockLLM.", exc
-            )
+            logger.info("[Inference] GGUF model loaded from '%s'.", model_path)
+        except Exception as exc:
+            logger.warning("[Inference] Failed to load model: %s. Using MockLLM.", exc)
             self._mock = MockLLM()
 
     @property
     def using_mock(self) -> bool:
         return self._mock is not None
 
-    # ── Action Decision ───────────────────────────────────────────────────────
+    # ── Hybrid action routing (DETERMINISTIC — not LLM-based) ─────────────────
 
     def __call__(self, prompt: str) -> str:
-        """Generate the next action JSON given a formatted prompt."""
+        """
+        In hybrid mode, the __call__ is no longer used for action routing.
+        It generates a plain-text response for text-generation tasks.
+        """
+        return self._generate_text(prompt, max_tokens=settings.MAX_TOKENS_PER_STEP)
+
+    def get_action_for_step(self, step: int, goal: str, history: List[Any]) -> Dict[str, Any]:
+        """Deterministic action selection — always reliable."""
+        return get_next_action(step, goal, history)
+
+    # ── Text Generation ───────────────────────────────────────────────────────
+
+    def _generate_text(self, prompt: str, max_tokens: int = 256) -> str:
+        """Internal text generation via real LLM or mock."""
         if self._mock is not None:
-            return self._mock(prompt)
+            return self._mock.generate_text(prompt, max_tokens)
 
-        output = self.llm(
-            prompt,
-            max_tokens=settings.MAX_TOKENS_PER_STEP,
-            temperature=settings.TEMPERATURE,
-            top_p=settings.TOP_P,
-            stop=["```", "\n\n\n"],
-            echo=False,
-        )
-        raw = output["choices"][0]["text"].strip()
-        logger.debug("[Inference] Raw LLM output: %s", raw[:200])
-        return raw
-
-    # ── Specialised Generators ────────────────────────────────────────────────
+        try:
+            output = self.llm(
+                prompt,
+                max_tokens=max_tokens,
+                temperature=settings.TEMPERATURE,
+                top_p=settings.TOP_P,
+                stop=["\n\n\n", "===", "---"],
+                echo=False,
+            )
+            return output["choices"][0]["text"].strip()
+        except Exception as exc:
+            logger.warning("[Inference] LLM generation failed: %s", exc)
+            return f"[Generation error: {exc}]"
 
     def generate_reflection(self, goal: str, synthesis: str) -> str:
         if self._mock is not None:
             return self._mock.generate_reflection(goal, synthesis)
+        prompt = REFLECTION_PROMPT.format(goal=goal, synthesis=synthesis[:500])
+        return self._generate_text(prompt, max_tokens=200)
 
-        prompt = REFLECTION_PROMPT_TEMPLATE.format(
-            system=SYSTEM_PROMPT, goal=goal, synthesis=synthesis
-        )
-        output = self.llm(
-            prompt,
-            max_tokens=256,
-            temperature=0.4,
-            stop=["\n\n"],
-            echo=False,
-        )
-        return output["choices"][0]["text"].strip()
-
-    def generate_hypotheses(self, goal: str, context: str) -> list[str]:
+    def generate_hypotheses(self, goal: str, context: str) -> List[str]:
         if self._mock is not None:
             return self._mock.generate_hypotheses(goal, context)
+        prompt = HYPOTHESIS_PROMPT.format(goal=goal, context=context[:600])
+        raw = self._generate_text(prompt, max_tokens=250)
+        # Parse H1:, H2:, H3: lines
+        hyps = re.findall(r"H\d+:\s*(.+)", raw)
+        return hyps if hyps else [raw.strip()]
 
-        prompt = HYPOTHESIS_PROMPT_TEMPLATE.format(
-            system=SYSTEM_PROMPT, goal=goal, context=context[:1000]
-        )
-        output = self.llm(
-            prompt,
-            max_tokens=256,
-            temperature=0.6,
-            stop=["```"],
-            echo=False,
-        )
-        raw = output["choices"][0]["text"].strip()
-        parsed = _extract_json(raw)
-        if parsed and "hypotheses" in parsed:
-            return parsed["hypotheses"]
-        return [raw]
-
-    def generate_plan(self, goal: str) -> list[str]:
+    def generate_plan(self, goal: str) -> List[str]:
         if self._mock is not None:
             return self._mock.generate_plan(goal)
+        prompt = PLANNING_PROMPT.format(goal=goal)
+        raw = self._generate_text(prompt, max_tokens=250)
+        # Parse numbered list
+        steps = re.findall(r"\d+[.)]\s*(.+)", raw)
+        return steps if steps else [raw.strip()]
 
-        prompt = PLANNING_PROMPT_TEMPLATE.format(
-            system=SYSTEM_PROMPT, goal=goal
+    def generate_summary(self, goal: str, context: List[str]) -> str:
+        """Generate a coherent research summary from accumulated context."""
+        if self._mock is not None:
+            return self._mock.generate_text(
+                SUMMARY_PROMPT.format(goal=goal, context="\n".join(context[:5]))
+            )
+        prompt = SUMMARY_PROMPT.format(
+            goal=goal,
+            context="\n".join(context[:5])[:800]
         )
-        output = self.llm(
-            prompt,
-            max_tokens=256,
-            temperature=0.2,
-            stop=["```"],
-            echo=False,
-        )
-        raw = output["choices"][0]["text"].strip()
-        parsed = _extract_json(raw)
-        if parsed and "plan" in parsed:
-            return parsed["plan"]
-        return [raw]
+        return self._generate_text(prompt, max_tokens=300)
 
     def extract_action(self, raw_response: str) -> Optional[Dict[str, Any]]:
-        """Parse the raw LLM text into an action dict."""
+        """Legacy compatibility — kept for any callers that still use it."""
         return _extract_json(raw_response)

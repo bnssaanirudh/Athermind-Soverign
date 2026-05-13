@@ -9,3 +9,6 @@ streamlit>=1.32.0
 plotly>=5.0
 streamlit-extras
 llama-cpp-python
+
+fastapi
+uvicorn[standard]
